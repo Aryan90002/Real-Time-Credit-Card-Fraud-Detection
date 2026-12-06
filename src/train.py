@@ -11,14 +11,26 @@ from src.evaluation import calculate_metrics, save_evaluation
 from src.models import build_model
 
 
-def train(data_path: str | Path, target: str = "Class", threshold: float = DEFAULT_THRESHOLD):
+def train(data_path: str | Path, target: str = "is_fraud", threshold: float = DEFAULT_THRESHOLD):
     X, y = load_dataset(data_path, target=target)
     if y.nunique() != 2:
         raise ValueError("Training requires both legitimate (0) and fraud (1) examples.")
 
-    X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=0.2, stratify=y, random_state=RANDOM_STATE
-    )
+    temporal_split = bool(X.attrs.get("temporal_ordered", False))
+    if temporal_split:
+        split_at = int(len(X) * 0.8)
+        X_train, X_test = X.iloc[:split_at], X.iloc[split_at:]
+        y_train, y_test = y.iloc[:split_at], y.iloc[split_at:]
+        if y_train.nunique() != 2 or y_test.nunique() != 2:
+            raise ValueError(
+                "Chronological split must contain both classes in train and test. "
+                "Check the time range or use a dataset with more fraud examples."
+            )
+    else:
+        X_train, X_test, y_train, y_test = train_test_split(
+            X, y, test_size=0.2, stratify=y, random_state=RANDOM_STATE
+        )
+
     model = build_model(X_train, y_train, random_state=RANDOM_STATE)
     model.fit(X_train, y_train)
 
@@ -31,7 +43,8 @@ def train(data_path: str | Path, target: str = "Class", threshold: float = DEFAU
         "fraud_rows": int(y.sum()),
         "feature_columns": list(X.columns),
         "target_column": target,
-        "model": "SMOTE + soft-voting XGBoost/Random Forest",
+        "split_strategy": "chronological 80/20" if temporal_split else "stratified random 80/20",
+        "model": "SMOTE + stacked XGBoost/Random Forest with Logistic Regression meta-learner",
     })
 
     ARTIFACT_DIR.mkdir(parents=True, exist_ok=True)
@@ -46,7 +59,7 @@ def train(data_path: str | Path, target: str = "Class", threshold: float = DEFAU
 def main():
     parser = argparse.ArgumentParser(description="Train and evaluate the fraud detection ensemble.")
     parser.add_argument("--data", default=str(DEFAULT_DATA_PATH), help="Path to labeled CSV dataset")
-    parser.add_argument("--target", default="Class", help="Binary target column (1 = fraud)")
+    parser.add_argument("--target", default="is_fraud", help="Binary target column (1 = fraud)")
     parser.add_argument("--threshold", type=float, default=DEFAULT_THRESHOLD, help="Fraud probability threshold")
     args = parser.parse_args()
     metrics = train(args.data, args.target, args.threshold)
