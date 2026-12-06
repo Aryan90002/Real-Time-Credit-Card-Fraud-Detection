@@ -2,6 +2,7 @@ from functools import lru_cache
 from time import perf_counter
 
 import joblib
+import numpy as np
 import pandas as pd
 
 from src.config import MODEL_PATH
@@ -14,7 +15,9 @@ def load_model_bundle(path: str | None = None):
         bundle = joblib.load(model_path)
     except FileNotFoundError as exc:
         raise FileNotFoundError(
-            f"Trained model not found at {model_path}. Run: python -m src.train --data data/transactions.csv"
+            f"Trained model not found at {model_path}. Run: "
+            "python -m src.train --data data/fraudTrain.csv "
+            "--test-data data/fraudTest.csv"
         ) from exc
     if not isinstance(bundle, dict) or "model" not in bundle or "features" not in bundle:
         raise ValueError("Model artifact has an unexpected format. Please retrain the model.")
@@ -28,7 +31,11 @@ def score_transaction(features: dict, bundle: dict | None = None) -> dict:
     if missing:
         raise ValueError(f"Missing required feature(s): {missing}")
 
-    row = pd.DataFrame([{name: features[name] for name in expected}], columns=expected)
+    values = {
+        name: np.nan if features[name] is None else features[name]
+        for name in expected
+    }
+    row = pd.DataFrame([values], columns=expected)
     started = perf_counter()
     probability = float(model_bundle["model"].predict_proba(row)[0, 1])
     elapsed_ms = (perf_counter() - started) * 1000
