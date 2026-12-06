@@ -34,8 +34,26 @@ def train(data_path: str | Path, target: str = "is_fraud", threshold: float = DE
     model = build_model(X_train, y_train, random_state=RANDOM_STATE)
     model.fit(X_train, y_train)
 
+    y_test_array = y_test.to_numpy()
     probabilities = model.predict_proba(X_test)[:, 1]
-    metrics = calculate_metrics(y_test.to_numpy(), probabilities, threshold)
+    metrics = calculate_metrics(y_test_array, probabilities, threshold)
+
+    # Compare the stacked model with its two fitted base learners at the same
+    # decision threshold. The reported percentage is measured, not hard-coded.
+    baseline_metrics = {}
+    for name in ("xgboost", "random_forest"):
+        base_probabilities = model.named_estimators_[name].predict_proba(X_test)[:, 1]
+        baseline_metrics[name] = calculate_metrics(y_test_array, base_probabilities, threshold)
+
+    rf_fpr = baseline_metrics["random_forest"]["false_positive_rate"]
+    if rf_fpr > 0:
+        metrics["false_positive_rate_reduction_vs_random_forest_pct"] = round(
+            100 * (rf_fpr - metrics["false_positive_rate"]) / rf_fpr, 3
+        )
+    else:
+        metrics["false_positive_rate_reduction_vs_random_forest_pct"] = None
+    metrics["base_model_metrics"] = baseline_metrics
+
     metrics.update({
         "dataset_rows": int(len(X)),
         "training_rows": int(len(X_train)),
@@ -52,7 +70,7 @@ def train(data_path: str | Path, target: str = "is_fraud", threshold: float = DE
         {"model": model, "features": list(X.columns), "threshold": threshold},
         ARTIFACT_DIR / "fraud_model.joblib",
     )
-    save_evaluation(y_test.to_numpy(), probabilities, metrics, ARTIFACT_DIR)
+    save_evaluation(y_test_array, probabilities, metrics, ARTIFACT_DIR)
     return metrics
 
 
