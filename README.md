@@ -1,38 +1,39 @@
 # Real-Time Credit Card Fraud Detection System
 
-A reproducible machine-learning application for identifying potentially fraudulent card transactions. The repository contains a training pipeline, model evaluation, a FastAPI scoring service, and a Streamlit dashboard.
+An end-to-end machine-learning prototype for identifying potentially fraudulent card transactions. It includes a reproducible training pipeline, evaluation reports, transaction feature engineering, a FastAPI scoring service, and a Streamlit dashboard.
 
-## What is implemented
+## Capabilities
 
-- Tabular data loading and validation for a labeled binary fraud dataset.
+- CSV data loading and binary-label validation.
 - Stratified train/test evaluation.
-- Preprocessing for numeric and categorical columns.
-- Training-fold-only SMOTE to reduce class imbalance without leaking synthetic examples into validation data.
-- Random Forest and XGBoost models combined with soft voting.
-- Precision, recall, F1, ROC-AUC, average precision, confusion matrix, and false-positive-rate reporting.
-- Persisted model bundle and prediction API.
-- Streamlit interface for scoring a transaction and viewing model information.
+- Deterministic transaction feature engineering (including log transforms for common `Amount` and `Time` fields).
+- Numeric imputation/scaling and categorical imputation/one-hot encoding.
+- SMOTE oversampling inside each base learner's training folds to limit validation leakage.
+- A stacked ensemble with XGBoost and Random Forest base learners and Logistic Regression as the meta-learner.
+- Precision, recall, F1, ROC-AUC, average precision, false-positive rate, and confusion-matrix reporting.
+- Persisted model bundle, single-transaction and batch prediction API endpoints.
+- Streamlit interface for manual transaction scoring.
 
-## Important note about reported metrics
+## Reported metrics must be reproduced
 
-The model performance depends on the exact dataset, feature definitions, split strategy, and environment. No performance numbers are claimed by this repository until you train and evaluate it on your dataset. The resume figures (1.2M transactions, 0.991 ROC-AUC, 94.3% recall, 91.7% precision, 46% lower false-positive rate, and sub-50ms scoring) are targets to validate, not preloaded or guaranteed results.
+Performance depends on the actual dataset, label quality, split strategy, feature columns, threshold, and hardware. This repository does **not** claim that the following resume figures have already been reproduced: 1.2M transactions, 0.991 ROC-AUC, 94.3% recall, 91.7% precision, 46% lower false-positive rate, and sub-50ms scoring. They are validation targets. Train the model on the exact dataset and retain the generated metrics and latency measurements before presenting these figures as achieved results.
 
 ## Dataset
 
-This project expects a CSV file with:
-- A binary target column identifying fraud (default: `Class`, with 1 = fraud and 0 = legitimate).
-- Transaction feature columns. Identifier-only columns can be excluded using configuration.
-- Optional numeric/categorical fields. The provided public credit-card benchmark dataset commonly uses anonymized numeric `V1`...`V28`, `Time`, and `Amount` features with `Class` as the target.
+The training CSV must contain:
+- A binary target column (default: `Class`), where 1 means fraud and 0 means legitimate.
+- One or more feature columns representing each transaction.
 
-Download your dataset from a legitimate source and place it at `data/transactions.csv`. Do not commit sensitive payment-card data or personally identifiable information. The dataset is intentionally not included in this repository.
+The well-known anonymized credit-card benchmark uses `V1`...`V28`, `Time`, `Amount`, and `Class`; other data sources may use different feature names. The pipeline supports numeric and categorical columns. Put your local dataset at `data/transactions.csv` or provide another path with `--data`.
 
-## Quick start
+Do not commit payment-card numbers, personally identifiable information, or private datasets. Dataset files are excluded from Git by `.gitignore`.
 
-### 1. Create an environment
+## Setup
 
 Python 3.10 or 3.11 is recommended.
 
-Windows PowerShell:
+### Windows PowerShell
+
 ```powershell
 py -3.11 -m venv .venv
 .\.venv\Scripts\Activate.ps1
@@ -40,7 +41,8 @@ python -m pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
-macOS/Linux:
+### macOS/Linux
+
 ```bash
 python3.11 -m venv .venv
 source .venv/bin/activate
@@ -48,43 +50,40 @@ python -m pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
-### 2. Add dataset
+## Train and evaluate
 
-Place the CSV at `data/transactions.csv`, or supply another path with `--data`.
-
-### 3. Train and evaluate
+1. Put the labeled CSV at `data/transactions.csv`.
+2. Train the ensemble:
 
 ```bash
 python -m src.train --data data/transactions.csv --target Class
 ```
 
-Outputs are written to `artifacts/`:
-- `fraud_model.joblib` — fitted preprocessing + ensemble pipeline.
-- `metrics.json` — held-out evaluation metrics.
+Optional decision threshold:
+
+```bash
+python -m src.train --data data/transactions.csv --target Class --threshold 0.5
+```
+
+The script writes the following local files to `artifacts/`:
+- `fraud_model.joblib` — fitted preprocessing and stacked model.
+- `metrics.json` — held-out evaluation metrics and sample counts.
 - `evaluation.png` — confusion matrix and ROC curve.
 
-### 4. Start the API
+The test partition is kept separate from preprocessing and model fitting. SMOTE is contained within each base learner pipeline and therefore operates only on the relevant training fold.
+
+## Run the API
 
 ```bash
 uvicorn api.main:app --reload
 ```
 
-Open http://127.0.0.1:8000/docs to test the prediction endpoint.
+Open http://127.0.0.1:8000/docs for interactive API documentation.
 
-### 5. Start the dashboard
-
-In another terminal:
-```bash
-streamlit run dashboard/app.py
-```
-
-The dashboard connects to the API at `http://127.0.0.1:8000`. Set `FRAUD_API_URL` to use another address.
-
-## API
+### Single transaction
 
 `POST /predict`
 
-Example request body (field names must match the features used for training):
 ```json
 {
   "features": {
@@ -96,32 +95,61 @@ Example request body (field names must match the features used for training):
 }
 ```
 
-The actual required fields are determined by your training CSV. The endpoint returns a fraud probability and a threshold-based label.
+The request must include every feature used during training. The response contains the fraud probability, configured threshold, predicted class, and measured model inference time for that request.
+
+### Batch scoring
+
+`POST /predict/batch` accepts 1–500 transactions in one request. Each transaction must use the same feature schema as the training CSV.
+
+### Health check
+
+`GET /health` indicates whether a trained model artifact is available.
+
+## Run the dashboard
+
+In a second terminal:
+
+```bash
+streamlit run dashboard/app.py
+```
+
+By default, the dashboard calls `http://127.0.0.1:8000`. Set `FRAUD_API_URL` to point it to another API address.
 
 ## Configuration
 
-Environment variables:
-- `FRAUD_MODEL_PATH`: model path (default `artifacts/fraud_model.joblib`).
-- `FRAUD_API_URL`: API base URL for Streamlit (default `http://127.0.0.1:8000`).
+- `FRAUD_MODEL_PATH`: model artifact path (default: `artifacts/fraud_model.joblib`).
+- `FRAUD_API_URL`: API base URL used by Streamlit (default: `http://127.0.0.1:8000`).
+- `FRAUD_THRESHOLD`: default decision threshold (default: `0.5`).
 
 ## Tests
 
 ```bash
-pytest
+pytest -q
 ```
 
-## Project structure
+A GitHub Actions workflow runs the test suite on pushes and pull requests to `main`.
+
+## Project layout
 
 ```
-api/                 FastAPI application
-dashboard/           Streamlit user interface
-src/                 Data loading, training, evaluation and inference
-tests/               Automated tests
-data/                Local dataset (not committed)
-artifacts/           Trained model and evaluation outputs (not committed)
-requirements.txt
+api/                    FastAPI scoring service
+dashboard/              Streamlit interface
+src/
+  config.py             Runtime configuration
+  data.py               CSV loading and validation
+  feature_engineering.py Deterministic transaction features
+  preprocessing.py      Imputation, scaling and encoding
+  models.py              SMOTE + stacked ensemble definition
+  train.py               Training and evaluation entry point
+  evaluation.py          Classification metrics and plots
+  inference.py           Model loading and transaction scoring
+tests/                   Automated tests
+data/                    Local dataset (not committed)
+artifacts/                Trained models and reports (not committed)
 ```
 
-## Responsible use
+## Limitations and responsible use
 
-This is an educational decision-support prototype, not a production payment authorization system. Fraud labels are highly imbalanced and a false positive can disrupt a legitimate customer transaction. Review thresholds with domain experts, monitor drift, protect transaction data, and require human governance before operational use.
+This is a portfolio/learning prototype, not a production payment authorization system. It implements request-based low-latency scoring, not a Kafka or other message-broker streaming deployment. Inference latency depends on the host machine, model size, request format, and server load; use the API's measured `inference_ms` value to benchmark it.
+
+Fraud detection errors can interrupt legitimate transactions or allow financial loss. Validate the model on representative, time-aware data; monitor drift; protect transaction data; calibrate decision thresholds; and require appropriate human and compliance review before operational use.
