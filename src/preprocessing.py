@@ -3,11 +3,14 @@ from sklearn.impute import SimpleImputer
 from sklearn.pipeline import Pipeline as SkPipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
+from src.feature_engineering import TransactionFeatureEngineer
+
 
 def build_preprocessor(X):
-    """Build train-fitted preprocessing for numeric and categorical columns."""
-    numeric_columns = X.select_dtypes(include=["number", "bool"]).columns.tolist()
-    categorical_columns = [c for c in X.columns if c not in numeric_columns]
+    """Build deterministic feature engineering and train-fitted preprocessing."""
+    engineered = TransactionFeatureEngineer().fit_transform(X)
+    numeric_columns = engineered.select_dtypes(include=["number", "bool"]).columns.tolist()
+    categorical_columns = [c for c in engineered.columns if c not in numeric_columns]
 
     numeric_pipeline = SkPipeline(
         steps=[
@@ -28,4 +31,11 @@ def build_preprocessor(X):
         transformers.append(("categorical", categorical_pipeline, categorical_columns))
     if not transformers:
         raise ValueError("No usable feature columns were found.")
-    return ColumnTransformer(transformers=transformers, remainder="drop")
+
+    column_transformer = ColumnTransformer(transformers=transformers, remainder="drop")
+    return SkPipeline(
+        steps=[
+            ("feature_engineering", TransactionFeatureEngineer()),
+            ("columns", column_transformer),
+        ]
+    )
