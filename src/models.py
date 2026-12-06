@@ -8,11 +8,18 @@ from xgboost import XGBClassifier
 from src.preprocessing import build_preprocessor
 
 
-def _base_pipeline(X, classifier, random_state: int, k_neighbors: int):
+def _base_pipeline(X, classifier, random_state: int, k_neighbors: int, sampling_ratio: float):
     return ImbPipeline(
         steps=[
             ("preprocessor", build_preprocessor(X)),
-            ("smote", SMOTE(random_state=random_state, k_neighbors=k_neighbors)),
+            (
+                "smote",
+                SMOTE(
+                    random_state=random_state,
+                    k_neighbors=k_neighbors,
+                    sampling_strategy=sampling_ratio,
+                ),
+            ),
             ("classifier", classifier),
         ]
     )
@@ -24,21 +31,24 @@ def build_model(X, y, random_state: int = 42):
     Each base learner owns its preprocessing and SMOTE steps. In stacking CV,
     these steps are fitted only on each fold's training partition, avoiding
     synthetic-sample leakage into the fold used to generate meta-features.
+    SMOTE targets a 10% minority-to-majority ratio for highly imbalanced data,
+    rather than forcing a memory-expensive 1:1 balance.
     """
     class_counts = y.value_counts()
     if len(class_counts) != 2:
         raise ValueError("Training requires both legitimate (0) and fraud (1) examples.")
 
     minority_count = int(class_counts.min())
+    majority_count = int(class_counts.max())
     if minority_count < 4:
         raise ValueError(
             "At least four examples in each class are required for stratified "
             "stacking with SMOTE. Add more labeled data."
         )
 
+    current_ratio = minority_count / majority_count
+    sampling_ratio = min(1.0, max(0.10, current_ratio + 0.01))
     cv_splits = min(5, max(2, minority_count // 2))
-    # Guarantee at least two minority examples remain in each stacking fold's
-    # training partition, then choose a valid SMOTE neighbor count.
     min_inner_train_count = int(minority_count * (cv_splits - 1) / cv_splits)
     k_neighbors = max(1, min(5, min_inner_train_count - 1))
 
@@ -68,8 +78,14 @@ def build_model(X, y, random_state: int = 42):
     )
     return StackingClassifier(
         estimators=[
-            ("xgboost", _base_pipeline(X, xgb, random_state, k_neighbors)),
-            ("random_forest", _base_pipeline(X, forest, random_state, k_neighbors)),
+            (
+                "xgboost",
+                _base_pipeline(X, xgb, random_state, k_neighbors, sampling_ratio),
+            ),
+            (
+                "random_forest",
+                _base_pipeline(X, forest, random_state, k_neighbors, sampling_ratio),
+            ),
         ],
         final_estimator=LogisticRegression(max_iter=1000, class_weight="balanced"),
         stack_method="predict_proba",
