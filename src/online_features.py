@@ -4,6 +4,7 @@ import math
 import os
 import sqlite3
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
@@ -42,6 +43,7 @@ class SQLiteTransactionHistory:
             "FRAUD_CARD_HASH_SALT", "local-development-only-change-before-deployment"
         )
         with self._connect() as connection:
+            connection.execute("PRAGMA journal_mode=WAL")
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS card_history (
@@ -56,10 +58,17 @@ class SQLiteTransactionHistory:
                 "ON card_history(card_key, event_time)"
             )
 
+    @contextmanager
     def _connect(self):
         connection = sqlite3.connect(self.db_path, timeout=30)
-        connection.execute("PRAGMA journal_mode=WAL")
-        return connection
+        try:
+            yield connection
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
 
     def _card_key(self, card_token: str) -> str:
         return hmac.new(
@@ -133,7 +142,6 @@ class SQLiteTransactionHistory:
                 "INSERT INTO card_history(card_key, event_time, amount) VALUES (?, ?, ?)",
                 (card_key, event_time, amount),
             )
-            connection.commit()
 
         result["feature_engineering_ms"] = round(feature_ms, 3)
         result["total_processing_ms"] = round((time.perf_counter() - started) * 1000, 3)
