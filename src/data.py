@@ -45,7 +45,7 @@ def _sparkov_features(
     """Create transaction features using strictly prior events for each card.
 
     When history_frame is supplied, its events seed the per-card history used
-    for the rows in frame. This supports a later, independent test CSV without
+    for rows in frame. This supports a later, independent test CSV without
     losing the training-period history needed by velocity features.
     """
     missing = SPARKOV_REQUIRED_COLUMNS - set(frame.columns)
@@ -119,11 +119,10 @@ def _sparkov_features(
         card_means[valid] = (totals_24h[valid] / n_24h[valid]).astype(np.float32)
         mean_24h[positions] = card_means
 
-    radians = np.radians
-    lat1 = radians(pd.to_numeric(ordered["lat"], errors="coerce").to_numpy(dtype=float))
-    lon1 = radians(pd.to_numeric(ordered["long"], errors="coerce").to_numpy(dtype=float))
-    lat2 = radians(pd.to_numeric(ordered["merch_lat"], errors="coerce").to_numpy(dtype=float))
-    lon2 = radians(pd.to_numeric(ordered["merch_long"], errors="coerce").to_numpy(dtype=float))
+    lat1 = np.radians(pd.to_numeric(ordered["lat"], errors="coerce").to_numpy(dtype=float))
+    lon1 = np.radians(pd.to_numeric(ordered["long"], errors="coerce").to_numpy(dtype=float))
+    lat2 = np.radians(pd.to_numeric(ordered["merch_lat"], errors="coerce").to_numpy(dtype=float))
+    lon2 = np.radians(pd.to_numeric(ordered["merch_long"], errors="coerce").to_numpy(dtype=float))
     delta_lat = lat2 - lat1
     delta_lon = lon2 - lon1
     haversine = np.sin(delta_lat / 2) ** 2 + np.cos(lat1) * np.cos(lat2) * np.sin(delta_lon / 2) ** 2
@@ -188,12 +187,24 @@ def load_dataset_with_history(
         and SPARKOV_REQUIRED_COLUMNS.issubset(evaluation_frame.columns)
     ):
         _validate_target(history_frame, target)
-        y = _validate_target(evaluation_frame, target)
-        X, _ = _sparkov_features(evaluation_frame, history_frame=history_frame)
-        return X, y.iloc[np.argsort(
-            pd.to_datetime(evaluation_frame["trans_date_trans_time"], errors="coerce").to_numpy(),
-            kind="stable",
-        )].reset_index(drop=True)
+        y_raw = _validate_target(evaluation_frame, target)
+        history_times = pd.to_datetime(
+            history_frame["trans_date_trans_time"], errors="coerce"
+        )
+        evaluation_times = pd.to_datetime(
+            evaluation_frame["trans_date_trans_time"], errors="coerce"
+        )
+        if history_times.isna().any() or evaluation_times.isna().any():
+            raise ValueError("Train/test transaction timestamps must all be valid.")
+        if history_times.max() > evaluation_times.min():
+            raise ValueError(
+                "The external test file must start at or after the final training timestamp "
+                "for this chronological history calculation."
+            )
+
+        X, y_sorted = _sparkov_features(evaluation_frame, history_frame=history_frame)
+        test_order = np.argsort(evaluation_times.to_numpy(), kind="stable")
+        return X, y_raw.iloc[test_order].reset_index(drop=True)
 
     X = evaluation_frame.drop(columns=[target])
     y = _validate_target(evaluation_frame, target)
