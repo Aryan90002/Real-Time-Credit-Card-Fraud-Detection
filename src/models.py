@@ -1,18 +1,47 @@
-from imblearn.pipeline import Pipeline as ImbPipeline
 from imblearn.over_sampling import SMOTE
-from sklearn.ensemble import RandomForestClassifier, VotingClassifier
+from imblearn.pipeline import Pipeline as ImbPipeline
+from sklearn.ensemble import RandomForestClassifier, StackingClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import StratifiedKFold
 from xgboost import XGBClassifier
 
 from src.preprocessing import build_preprocessor
 
 
-def build_model(X, y, random_state: int = 42):
-    """Build a leakage-safe pipeline; SMOTE is fitted only on training data."""
-    positives = int((y == 1).sum())
-    if positives < 2:
-        raise ValueError("At least two fraud examples are required to train SMOTE.")
+def _base_pipeline(X, classifier, random_state: int, k_neighbors: int):
+    return ImbPipeline(
+        steps=[
+            ("preprocessor", build_preprocessor(X)),
+            ("smote", SMOTE(random_state=random_state, k_neighbors=k_neighbors)),
+            ("classifier", classifier),
+        ]
+    )
 
-    preprocessor = build_preprocessor(X)
+
+def build_model(X, y, random_state: int = 42):
+    """Build a stacked XGBoost/Random Forest model with fold-local SMOTE.
+
+    Each base learner owns its preprocessing and SMOTE steps. In stacking CV,
+    these steps are fitted only on each fold's training partition, avoiding
+    synthetic-sample leakage into the fold used to generate meta-features.
+    """
+    class_counts = y.value_counts()
+    if len(class_counts) != 2:
+        raise ValueError("Training requires both legitimate (0) and fraud (1) examples.")
+
+    minority_count = int(class_counts.min())
+    if minority_count < 4:
+        raise ValueError(
+            "At least four examples in each class are required for stratified "
+            "stacking with SMOTE. Add more labeled data."
+        )
+
+    cv_splits = min(5, max(2, minority_count // 2))
+    # Guarantee at least two minority examples remain in each stacking fold's
+    # training partition, then choose a valid SMOTE neighbor count.
+    min_inner_train_count = int(minority_count * (cv_splits - 1) / cv_splits)
+    k_neighbors = max(1, min(5, min_inner_train_count - 1))
+
     xgb = XGBClassifier(
         n_estimators=350,
         max_depth=5,
@@ -33,19 +62,18 @@ def build_model(X, y, random_state: int = 42):
         random_state=random_state,
         n_jobs=-1,
     )
-    ensemble = VotingClassifier(
-        estimators=[("xgboost", xgb), ("random_forest", forest)],
-        voting="soft",
-        weights=[2, 1],
-        n_jobs=1,
-    )
 
-    # Use a conservative neighbor count for small demonstration datasets.
-    k_neighbors = min(5, positives - 1)
-    return ImbPipeline(
-        steps=[
-            ("preprocessor", preprocessor),
-            ("smote", SMOTE(random_state=random_state, k_neighbors=k_neighbors)),
-            ("ensemble", ensemble),
-        ]
+    stacking_cv = StratifiedKFold(
+        n_splits=cv_splits, shuffle=True, random_state=random_state
+    )
+    return StackingClassifier(
+        estimators=[
+            ("xgboost", _base_pipeline(X, xgb, random_state, k_neighbors)),
+            ("random_forest", _base_pipeline(X, forest, random_state, k_neighbors)),
+        ],
+        final_estimator=LogisticRegression(max_iter=1000, class_weight="balanced"),
+        stack_method="predict_proba",
+        cv=stacking_cv,
+        n_jobs=1,
+        passthrough=False,
     )
