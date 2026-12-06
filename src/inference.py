@@ -1,4 +1,6 @@
 from functools import lru_cache
+from time import perf_counter
+
 import joblib
 import pandas as pd
 
@@ -20,16 +22,20 @@ def load_model_bundle(path: str | None = None):
 
 
 def score_transaction(features: dict, bundle: dict | None = None) -> dict:
-    model_bundle = bundle or load_model_bundle()
+    model_bundle = bundle if bundle is not None else load_model_bundle()
     expected = model_bundle["features"]
     missing = [name for name in expected if name not in features]
     if missing:
         raise ValueError(f"Missing required feature(s): {missing}")
+
     row = pd.DataFrame([{name: features[name] for name in expected}], columns=expected)
+    started = perf_counter()
     probability = float(model_bundle["model"].predict_proba(row)[0, 1])
+    elapsed_ms = (perf_counter() - started) * 1000
     threshold = float(model_bundle.get("threshold", 0.5))
     return {
         "fraud_probability": probability,
         "threshold": threshold,
         "prediction": "fraud" if probability >= threshold else "legitimate",
+        "inference_ms": round(elapsed_ms, 3),
     }
