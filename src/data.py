@@ -10,12 +10,43 @@ SPARKOV_REQUIRED_COLUMNS = {
 }
 
 
-def _sparkov_features(frame: pd.DataFrame) -> tuple[pd.DataFrame, pd.Series]:
-    """Create transaction-only features from the Sparkov fraud-detection CSV.
+def _read_frame(path: str | Path, target: str) -> pd.DataFrame:
+    csv_path = Path(path)
+    if not csv_path.exists():
+        raise FileNotFoundError(f"Dataset not found: {csv_path}")
+    columns = pd.read_csv(csv_path, nrows=0).columns.tolist()
+    if target == "is_fraud" and SPARKOV_REQUIRED_COLUMNS.issubset(columns):
+        wanted = SPARKOV_REQUIRED_COLUMNS | {target}
+        if "state" in columns:
+            wanted.add("state")
+        return pd.read_csv(csv_path, usecols=lambda name: name in wanted)
+    return pd.read_csv(csv_path)
 
-    Card-number identifiers are used only to build strictly historical
-    per-card velocity features and are removed from the returned feature set.
-    Names, addresses, birth dates, and other direct identifiers are never used.
+
+def _validate_target(frame: pd.DataFrame, target: str) -> pd.Series:
+    if frame.empty:
+        raise ValueError("Dataset is empty.")
+    if target not in frame.columns:
+        raise ValueError(
+            f"Target column '{target}' was not found. Available columns: {list(frame.columns)}"
+        )
+    y = frame[target]
+    if y.isna().any():
+        raise ValueError(f"Target column '{target}' contains missing values.")
+    labels = set(pd.Series(y).unique().tolist())
+    if not labels.issubset({0, 1, False, True}):
+        raise ValueError(f"Target must be binary 0/1; found labels: {sorted(labels)}")
+    return y.astype(int).reset_index(drop=True)
+
+
+def _sparkov_features(
+    frame: pd.DataFrame, history_frame: pd.DataFrame | None = None
+) -> tuple[pd.DataFrame, pd.Series]:
+    """Create transaction features using strictly prior events for each card.
+
+    When history_frame is supplied, its events seed the per-card history used
+    for the rows in frame. This supports a later, independent test CSV without
+    losing the training-period history needed by velocity features.
     """
     missing = SPARKOV_REQUIRED_COLUMNS - set(frame.columns)
     if missing:
@@ -34,25 +65,48 @@ def _sparkov_features(frame: pd.DataFrame) -> tuple[pd.DataFrame, pd.Series]:
     amount_values = amounts.to_numpy(dtype=float)
     time_ns = times.astype("int64").to_numpy()
 
-    # Historical, card-specific activity features. searchsorted(..., side='left')
-    # excludes all transactions at the current timestamp, preventing same-time
-    # transactions from using one another as history.
+    history_groups = {}
+    history_timestamps = None
+    if history_frame is not None:
+        history_timestamps = pd.to_datetime(
+            history_frame["trans_date_trans_time"], errors="coerce"
+        )
+        if history_timestamps.isna().any():
+            raise ValueError("History contains invalid transaction timestamps.")
+        history_groups = history_frame.groupby("cc_num", sort=False).indices
+
     count_1h = np.zeros(len(ordered), dtype=np.float32)
     count_24h = np.zeros(len(ordered), dtype=np.float32)
     mean_24h = np.full(len(ordered), np.nan, dtype=np.float32)
-    prefix_windows = {
-        "1h": np.int64(pd.Timedelta(hours=1).value),
-        "24h": np.int64(pd.Timedelta(hours=24).value),
-    }
+    one_hour_ns = np.int64(pd.Timedelta(hours=1).value)
+    one_day_ns = np.int64(pd.Timedelta(hours=24).value)
 
     for positions in ordered.groupby("cc_num", sort=False).indices.values():
-        card_times = time_ns[positions]
-        card_amounts = amount_values[positions]
-        prefix = np.concatenate(([0.0], np.cumsum(card_amounts, dtype=np.float64)))
-        right = np.searchsorted(card_times, card_times, side="left")
+        card = ordered.iloc[int(positions[0])]["cc_num"]
+        card_times_current = time_ns[positions]
+        card_amounts_current = amount_values[positions]
 
-        left_1h = np.searchsorted(card_times, card_times - prefix_windows["1h"], side="left")
-        left_24h = np.searchsorted(card_times, card_times - prefix_windows["24h"], side="left")
+        history_positions = history_groups.get(card)
+        if history_positions is not None and len(history_positions):
+            history_rows = history_frame.iloc[history_positions]
+            hist_times = history_timestamps.iloc[history_positions].astype("int64").to_numpy()
+            hist_amounts = (
+                pd.to_numeric(history_rows["amt"], errors="coerce")
+                .fillna(0).clip(lower=0).to_numpy(dtype=float)
+            )
+            merge_order = np.argsort(hist_times, kind="stable")
+            hist_times = hist_times[merge_order]
+            hist_amounts = hist_amounts[merge_order]
+            card_times = np.concatenate((hist_times, card_times_current))
+            card_amounts = np.concatenate((hist_amounts, card_amounts_current))
+        else:
+            card_times = card_times_current
+            card_amounts = card_amounts_current
+
+        prefix = np.concatenate(([0.0], np.cumsum(card_amounts, dtype=np.float64)))
+        right = np.searchsorted(card_times, card_times_current, side="left")
+        left_1h = np.searchsorted(card_times, card_times_current - one_hour_ns, side="left")
+        left_24h = np.searchsorted(card_times, card_times_current - one_day_ns, side="left")
 
         n_1h = right - left_1h
         n_24h = right - left_24h
@@ -97,7 +151,6 @@ def _sparkov_features(frame: pd.DataFrame) -> tuple[pd.DataFrame, pd.Series]:
         "amount_to_card_mean_24h": amount_values / np.maximum(mean_24h, 1e-3),
     })
 
-    # Keep useful merchant context; remove cardholder and transaction identifiers.
     for column in ("merchant", "category", "state"):
         if column in ordered.columns:
             values = ordered[column].astype("object")
@@ -110,31 +163,9 @@ def _sparkov_features(frame: pd.DataFrame) -> tuple[pd.DataFrame, pd.Series]:
 
 
 def load_dataset(path: str | Path, target: str = "is_fraud") -> tuple[pd.DataFrame, pd.Series]:
-    """Load a labeled CSV, returning features and a binary fraud target.
-
-    Recognizes the Sparkov/Kaggle schema and builds chronological behavioral
-    features. Other datasets use a generic tabular loading path.
-    """
-    csv_path = Path(path)
-    if not csv_path.exists():
-        raise FileNotFoundError(
-            f"Dataset not found: {csv_path}. Download a labeled dataset and pass its path with --data."
-        )
-
-    frame = pd.read_csv(csv_path)
-    if frame.empty:
-        raise ValueError("Dataset is empty.")
-    if target not in frame.columns:
-        raise ValueError(
-            f"Target column '{target}' was not found. Available columns: {list(frame.columns)}"
-        )
-
-    y = frame[target]
-    if y.isna().any():
-        raise ValueError(f"Target column '{target}' contains missing values.")
-    labels = set(pd.Series(y).unique().tolist())
-    if not labels.issubset({0, 1, False, True}):
-        raise ValueError(f"Target must be binary 0/1; found labels: {sorted(labels)}")
+    """Load a labeled CSV, returning engineered features and a binary target."""
+    frame = _read_frame(path, target)
+    y = _validate_target(frame, target)
 
     if target == "is_fraud" and SPARKOV_REQUIRED_COLUMNS.issubset(frame.columns):
         return _sparkov_features(frame)
@@ -142,4 +173,28 @@ def load_dataset(path: str | Path, target: str = "is_fraud") -> tuple[pd.DataFra
     X = frame.drop(columns=[target])
     if X.shape[1] == 0:
         raise ValueError("Dataset must contain at least one feature column.")
-    return X, y.astype(int).reset_index(drop=True)
+    return X, y
+
+
+def load_dataset_with_history(
+    path: str | Path, history_path: str | Path, target: str = "is_fraud"
+) -> tuple[pd.DataFrame, pd.Series]:
+    """Load an evaluation CSV and calculate velocity features using prior training rows."""
+    history_frame = _read_frame(history_path, target)
+    evaluation_frame = _read_frame(path, target)
+    if (
+        target == "is_fraud"
+        and SPARKOV_REQUIRED_COLUMNS.issubset(history_frame.columns)
+        and SPARKOV_REQUIRED_COLUMNS.issubset(evaluation_frame.columns)
+    ):
+        _validate_target(history_frame, target)
+        y = _validate_target(evaluation_frame, target)
+        X, _ = _sparkov_features(evaluation_frame, history_frame=history_frame)
+        return X, y.iloc[np.argsort(
+            pd.to_datetime(evaluation_frame["trans_date_trans_time"], errors="coerce").to_numpy(),
+            kind="stable",
+        )].reset_index(drop=True)
+
+    X = evaluation_frame.drop(columns=[target])
+    y = _validate_target(evaluation_frame, target)
+    return X, y
