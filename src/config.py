@@ -2,7 +2,7 @@ from pathlib import Path
 import os
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
-DEFAULT_DATA_PATH = ROOT_DIR / "data" / "transactions.csv"
+DEFAULT_DATA_PATH = ROOT_DIR / "data" / "fraudTrain.csv"
 ARTIFACT_DIR = ROOT_DIR / "artifacts"
 MODEL_PATH = Path(os.getenv("FRAUD_MODEL_PATH", ARTIFACT_DIR / "fraud_model.joblib"))
 METRICS_PATH = ARTIFACT_DIR / "metrics.json"
