@@ -58,3 +58,46 @@ def test_raw_transaction_endpoint_rejects_invalid_coordinates():
     }
     response = client.post("/transactions/score", json=payload)
     assert response.status_code == 422
+
+
+def test_batch_prediction_preserves_order_and_response_shape(monkeypatch):
+    calls = []
+
+    def fake_score_transactions(records):
+        calls.append(records)
+        return [
+            {
+                "fraud_probability": value["amount"] / 100,
+                "threshold": 0.5,
+                "prediction": "fraud" if value["amount"] >= 50 else "legitimate",
+                "inference_ms": 0.1,
+            }
+            for value in records
+        ]
+
+    monkeypatch.setattr("api.main.score_transactions", fake_score_transactions)
+    records = [{"amount": 10}, {"amount": 60}, {"amount": 30}]
+    response = client.post(
+        "/predict/batch",
+        json={"transactions": [{"features": row} for row in records]},
+    )
+
+    assert response.status_code == 200
+    assert calls == [records]
+    body = response.json()
+    assert body["count"] == 3
+    assert [item["fraud_probability"] for item in body["results"]] == [0.1, 0.6, 0.3]
+    assert [item["prediction"] for item in body["results"]] == [
+        "legitimate", "fraud", "legitimate"
+    ]
+    assert all(set(item) == {
+        "fraud_probability", "threshold", "prediction", "inference_ms"
+    } for item in body["results"])
+
+
+def test_batch_prediction_validates_transaction_count():
+    assert client.post("/predict/batch", json={"transactions": []}).status_code == 422
+    too_many = [{"features": {"amount": 1}} for _ in range(501)]
+    assert client.post(
+        "/predict/batch", json={"transactions": too_many}
+    ).status_code == 422

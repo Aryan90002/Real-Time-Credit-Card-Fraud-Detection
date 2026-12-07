@@ -4,11 +4,13 @@ from pathlib import Path
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+import numpy as np
 from sklearn.metrics import (
     average_precision_score,
     confusion_matrix,
     f1_score,
     precision_score,
+    precision_recall_curve,
     recall_score,
     roc_auc_score,
     roc_curve,
@@ -30,34 +32,75 @@ def calculate_metrics(y_true, probabilities, threshold: float = 0.5) -> dict:
         "false_positives": int(fp),
         "true_negatives": int(tn),
         "false_negatives": int(fn),
+        "confusion_matrix": [[int(tn), int(fp)], [int(fn), int(tp)]],
     }
 
 
-def save_evaluation(y_true, probabilities, metrics: dict, output_dir: str | Path) -> None:
+def select_threshold(
+    y_true, probabilities, minimum_recall: float = 0.95
+) -> float:
+    """Choose the highest-precision threshold that meets a recall floor.
+
+    If several thresholds have the same best precision, choose the highest
+    threshold, which yields fewer predicted positives while preserving that
+    precision and the requested recall floor.
+    """
+    if not 0 <= minimum_recall <= 1:
+        raise ValueError("minimum_recall must be between 0 and 1.")
+    labels = np.asarray(y_true)
+    scores = np.asarray(probabilities, dtype=float)
+    if labels.ndim != 1 or scores.ndim != 1 or len(labels) != len(scores):
+        raise ValueError("y_true and probabilities must be one-dimensional and equal length.")
+    if len(labels) == 0:
+        raise ValueError("Cannot select a threshold from empty data.")
+    if not np.isfinite(scores).all() or np.any((scores < 0) | (scores > 1)):
+        raise ValueError("Probabilities must be finite values between 0 and 1.")
+    if not np.isin(labels, [0, 1]).all() or not np.any(labels == 1):
+        raise ValueError("Threshold selection requires binary labels with positive examples.")
+
+    precision, recall, thresholds = precision_recall_curve(labels, scores)
+    eligible = recall[:-1] >= minimum_recall
+    if not eligible.any():
+        raise ValueError("No threshold satisfies the requested minimum recall.")
+
+    best_precision = precision[:-1][eligible].max()
+    best_indices = np.flatnonzero(eligible & (precision[:-1] == best_precision))
+    return float(thresholds[best_indices[-1]])
+
+
+def save_comparison_evaluation(
+    y_true,
+    probabilities_by_model: dict[str, np.ndarray],
+    metrics: dict,
+    output_dir: str | Path,
+) -> None:
     output = Path(output_dir)
     output.mkdir(parents=True, exist_ok=True)
     (output / "metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
 
-    predictions = (probabilities >= metrics["threshold"]).astype(int)
-    matrix = confusion_matrix(y_true, predictions, labels=[0, 1])
-    fpr, tpr, _ = roc_curve(y_true, probabilities)
+    model_metrics = metrics["test"]["models"]
+    names = list(probabilities_by_model)
+    fig, axes = plt.subplots(1, len(names) + 1, figsize=(6 * (len(names) + 1), 4.5))
+    for axis, name in zip(axes[:-1], names):
+        matrix = np.asarray(model_metrics[name]["confusion_matrix"])
+        axis.imshow(matrix, cmap="Blues")
+        axis.set_title(f"{name} confusion matrix\nthreshold={model_metrics[name]['threshold']:.5f}")
+        axis.set_xlabel("Predicted label")
+        axis.set_ylabel("True label")
+        axis.set_xticks([0, 1], ["Legitimate", "Fraud"])
+        axis.set_yticks([0, 1], ["Legitimate", "Fraud"])
+        for (row, col), value in np.ndenumerate(matrix):
+            axis.text(col, row, str(value), ha="center", va="center")
 
-    fig, axes = plt.subplots(1, 2, figsize=(11, 4.5))
-    axes[0].imshow(matrix, cmap="Blues")
-    axes[0].set_title("Confusion matrix")
-    axes[0].set_xlabel("Predicted label")
-    axes[0].set_ylabel("True label")
-    axes[0].set_xticks([0, 1], ["Legitimate", "Fraud"])
-    axes[0].set_yticks([0, 1], ["Legitimate", "Fraud"])
-    for (row, col), value in __import__("numpy").ndenumerate(matrix):
-        axes[0].text(col, row, str(value), ha="center", va="center")
-
-    axes[1].plot(fpr, tpr, label=f"ROC-AUC = {metrics['roc_auc']:.4f}")
-    axes[1].plot([0, 1], [0, 1], linestyle="--", label="Random baseline")
-    axes[1].set_title("ROC curve")
-    axes[1].set_xlabel("False positive rate")
-    axes[1].set_ylabel("True positive rate")
-    axes[1].legend(loc="lower right")
+    roc_axis = axes[-1]
+    for name, probabilities in probabilities_by_model.items():
+        fpr, tpr, _ = roc_curve(y_true, probabilities)
+        roc_axis.plot(fpr, tpr, label=f"{name} AUC={model_metrics[name]['roc_auc']:.4f}")
+    roc_axis.plot([0, 1], [0, 1], linestyle="--", label="Random baseline")
+    roc_axis.set_title("ROC curves")
+    roc_axis.set_xlabel("False positive rate")
+    roc_axis.set_ylabel("True positive rate")
+    roc_axis.legend(loc="lower right")
     fig.tight_layout()
     fig.savefig(output / "evaluation.png", dpi=150)
     plt.close(fig)

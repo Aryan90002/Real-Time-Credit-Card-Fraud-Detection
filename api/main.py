@@ -3,7 +3,7 @@ from datetime import datetime
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
-from src.inference import load_model_bundle, score_transaction
+from src.inference import load_model_bundle, score_transaction, score_transactions
 from src.online_features import SQLiteTransactionHistory
 
 app = FastAPI(
@@ -62,7 +62,9 @@ def predict_batch(request: BatchPredictionRequest):
     try:
         return {
             "count": len(request.transactions),
-            "results": [score_transaction(item.features) for item in request.transactions],
+            "results": score_transactions(
+                [item.features for item in request.transactions]
+            ),
         }
     except FileNotFoundError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc

@@ -9,9 +9,10 @@ from src.preprocessing import build_preprocessor
 
 
 def _base_pipeline(X, classifier, random_state: int, k_neighbors: int, sampling_ratio: float):
+    preprocessor = build_preprocessor(X)
     return ImbPipeline(
         steps=[
-            ("preprocessor", build_preprocessor(X)),
+            *preprocessor.steps,
             (
                 "smote",
                 SMOTE(
@@ -92,4 +93,33 @@ def build_model(X, y, random_state: int = 42):
         cv=stacking_cv,
         n_jobs=1,
         passthrough=False,
+    )
+
+
+def build_random_forest_pipeline(X, y, random_state: int = 42):
+    """Build the project's existing Random Forest learner for rolling folds."""
+    class_counts = y.value_counts()
+    if len(class_counts) != 2:
+        raise ValueError("Training requires both legitimate (0) and fraud (1) examples.")
+    minority_count = int(class_counts.min())
+    majority_count = int(class_counts.max())
+    if minority_count < 2:
+        raise ValueError("At least two examples in each class are required for SMOTE.")
+
+    sampling_ratio = min(1.0, max(0.10, minority_count / majority_count + 0.01))
+    k_neighbors = min(5, minority_count - 1)
+    forest = RandomForestClassifier(
+        n_estimators=300,
+        max_depth=None,
+        min_samples_leaf=2,
+        class_weight="balanced_subsample",
+        random_state=random_state,
+        n_jobs=-1,
+    )
+    return _base_pipeline(
+        X,
+        forest,
+        random_state=random_state,
+        k_neighbors=k_neighbors,
+        sampling_ratio=sampling_ratio,
     )

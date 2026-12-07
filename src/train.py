@@ -3,110 +3,186 @@ import json
 from pathlib import Path
 
 import joblib
-from sklearn.model_selection import train_test_split
 
-from src.config import ARTIFACT_DIR, DEFAULT_DATA_PATH, DEFAULT_THRESHOLD, RANDOM_STATE
-from src.data import load_dataset, load_dataset_with_history
-from src.evaluation import calculate_metrics, save_evaluation
+from src.config import ARTIFACT_DIR, DEFAULT_DATA_PATH, RANDOM_STATE
+from src.data import load_chronological_split, load_dataset_with_history
+from src.evaluation import (
+    calculate_metrics,
+    save_comparison_evaluation,
+    select_threshold,
+)
 from src.models import build_model
 
 
-def train(
-    data_path: str | Path,
-    target: str = "is_fraud",
-    threshold: float = DEFAULT_THRESHOLD,
-    test_data_path: str | Path | None = None,
-):
-    X, y = load_dataset(data_path, target=target)
-    if y.nunique() != 2:
-        raise ValueError("Training requires both legitimate (0) and fraud (1) examples.")
-
-    if test_data_path:
-        X_train, y_train = X, y
-        X_test, y_test = load_dataset_with_history(
-            test_data_path, history_path=data_path, target=target
+def _check_feature_columns(reference, candidate, split_name: str):
+    missing = set(reference.columns) - set(candidate.columns)
+    extra = set(candidate.columns) - set(reference.columns)
+    if missing or extra:
+        raise ValueError(
+            f"Train/{split_name} feature columns do not match. "
+            f"Missing: {sorted(missing)}; extra: {sorted(extra)}"
         )
-        missing = set(X_train.columns) - set(X_test.columns)
-        extra = set(X_test.columns) - set(X_train.columns)
-        if missing or extra:
-            raise ValueError(
-                f"Train/test feature columns do not match. Missing: {sorted(missing)}; "
-                f"extra: {sorted(extra)}"
-            )
-        X_test = X_test.loc[:, X_train.columns]
-        split_strategy = "independent chronological test CSV with training-period history"
-    else:
-        temporal_split = bool(X.attrs.get("temporal_ordered", False))
-        if temporal_split:
-            split_at = int(len(X) * 0.8)
-            X_train, X_test = X.iloc[:split_at], X.iloc[split_at:]
-            y_train, y_test = y.iloc[:split_at], y.iloc[split_at:]
-            split_strategy = "chronological 80/20 within training CSV"
-            if y_train.nunique() != 2 or y_test.nunique() != 2:
-                raise ValueError(
-                    "Chronological split must contain both classes in train and test. "
-                    "Check the time range or use a dataset with more fraud examples."
-                )
-        else:
-            X_train, X_test, y_train, y_test = train_test_split(
-                X, y, test_size=0.2, stratify=y, random_state=RANDOM_STATE
-            )
-            split_strategy = "stratified random 80/20"
+    return candidate.loc[:, reference.columns]
 
-    if y_train.nunique() != 2 or y_test.nunique() != 2:
-        raise ValueError("Both train and test partitions must contain both classes.")
+
+def _validate_class_support(y, split_name: str):
+    if y.nunique() != 2:
+        raise ValueError(f"{split_name} partition must contain both target classes.")
+
+
+def train(
+    data_path: str | Path = DEFAULT_DATA_PATH,
+    target: str = "is_fraud",
+    test_data_path: str | Path = "data/fraudTest.csv",
+    minimum_recall: float = 0.95,
+):
+    """Train chronologically, select cutoffs on validation, then test once."""
+    if not 0 <= minimum_recall <= 1:
+        raise ValueError("minimum_recall must be between 0 and 1.")
+
+    X_train, y_train, X_validation, y_validation = load_chronological_split(
+        data_path, target=target, train_fraction=0.8
+    )
+    X_validation = _check_feature_columns(X_train, X_validation, "validation")
+    _validate_class_support(y_train, "Training")
+    _validate_class_support(y_validation, "Validation")
+
+    # The external test follows the full labeled train period chronologically.
+    # Its history features can use prior transactions from both train and validation
+    # periods, but neither the labels nor test features participate in model fitting
+    # or threshold selection.
+    X_test, y_test = load_dataset_with_history(
+        test_data_path, history_path=data_path, target=target
+    )
+    X_test = _check_feature_columns(X_train, X_test, "test")
+    _validate_class_support(y_test, "Test")
 
     model = build_model(X_train, y_train, random_state=RANDOM_STATE)
     model.fit(X_train, y_train)
 
-    y_test_array = y_test.to_numpy()
-    probabilities = model.predict_proba(X_test)[:, 1]
-    metrics = calculate_metrics(y_test_array, probabilities, threshold)
-
-    baseline_metrics = {}
-    for name in ("xgboost", "random_forest"):
-        base_probabilities = model.named_estimators_[name].predict_proba(X_test)[:, 1]
-        baseline_metrics[name] = calculate_metrics(y_test_array, base_probabilities, threshold)
-
-    rf_fpr = baseline_metrics["random_forest"]["false_positive_rate"]
-    if rf_fpr > 0:
-        metrics["false_positive_rate_reduction_vs_random_forest_pct"] = round(
-            100 * (rf_fpr - metrics["false_positive_rate"]) / rf_fpr, 3
+    validation_probabilities = {
+        "ensemble": model.predict_proba(X_validation)[:, 1],
+        "random_forest": model.named_estimators_["random_forest"].predict_proba(
+            X_validation
+        )[:, 1],
+    }
+    selected_thresholds = {
+        name: select_threshold(
+            y_validation.to_numpy(), probabilities, minimum_recall=minimum_recall
         )
-    else:
-        metrics["false_positive_rate_reduction_vs_random_forest_pct"] = None
-    metrics["base_model_metrics"] = baseline_metrics
+        for name, probabilities in validation_probabilities.items()
+    }
+    validation_metrics = {
+        name: calculate_metrics(
+            y_validation.to_numpy(), probabilities, threshold=selected_thresholds[name]
+        )
+        for name, probabilities in validation_probabilities.items()
+    }
 
-    metrics.update({
-        "dataset_rows": int(len(X_train)),
-        "training_rows": int(len(X_train)),
-        "test_rows": int(len(X_test)),
-        "fraud_rows": int(y_train.sum()),
-        "test_fraud_rows": int(y_test.sum()),
-        "feature_columns": list(X_train.columns),
-        "target_column": target,
-        "split_strategy": split_strategy,
-        "test_data_path": str(test_data_path) if test_data_path else None,
+    # FraudTest is scored once after all thresholds have been selected.
+    test_probabilities = {
+        "ensemble": model.predict_proba(X_test)[:, 1],
+        "random_forest": model.named_estimators_["random_forest"].predict_proba(
+            X_test
+        )[:, 1],
+    }
+    test_metrics = {
+        name: calculate_metrics(
+            y_test.to_numpy(), probabilities, threshold=selected_thresholds[name]
+        )
+        for name, probabilities in test_probabilities.items()
+    }
+
+    rf_fpr = test_metrics["random_forest"]["false_positive_rate"]
+    ensemble_fpr = test_metrics["ensemble"]["false_positive_rate"]
+    fpr_reduction_vs_rf = (
+        100 * (rf_fpr - ensemble_fpr) / rf_fpr if rf_fpr > 0 else None
+    )
+
+    train_timestamps = X_train.attrs.get("timestamp_range")
+    validation_timestamps = X_validation.attrs.get("timestamp_range")
+    test_timestamps = X_test.attrs.get("timestamp_range")
+    metrics = {
+        "threshold_selection": {
+            "method": "maximize precision subject to validation recall >= minimum_recall",
+            "minimum_recall": float(minimum_recall),
+            "thresholds": selected_thresholds,
+            "thresholds_selected_using": "fraudTrain.csv final chronological 20% only",
+            "fraudTest_used_for_threshold_selection": False,
+            "baseline_threshold_selected_independently": True,
+        },
+        "split": {
+            "strategy": "chronological first 80% train / final 20% validation",
+            "training_rows": int(len(X_train)),
+            "validation_rows": int(len(X_validation)),
+            "test_rows": int(len(X_test)),
+            "training_timestamp_range": train_timestamps,
+            "validation_timestamp_range": validation_timestamps,
+            "test_timestamp_range": test_timestamps,
+            "training_csv": str(data_path),
+            "test_csv": str(test_data_path),
+        },
+        "validation": {"models": validation_metrics},
+        "test": {
+            "evaluated_once_after_threshold_selection": True,
+            "models": test_metrics,
+            "ensemble_false_positive_rate_reduction_vs_random_forest_pct": (
+                round(float(fpr_reduction_vs_rf), 3)
+                if fpr_reduction_vs_rf is not None
+                else None
+            ),
+        },
         "model": "SMOTE + stacked XGBoost/Random Forest with Logistic Regression meta-learner",
-    })
+        "training_details": {
+            "preprocessing_fit_scope": "training partition; fold-local in stacking CV",
+            "smote_fit_scope": "training folds only",
+            "historical_features": "strictly prior card transactions only",
+            "random_state": RANDOM_STATE,
+        },
+    }
 
     ARTIFACT_DIR.mkdir(parents=True, exist_ok=True)
     joblib.dump(
-        {"model": model, "features": list(X_train.columns), "threshold": threshold},
+        {
+            "model": model,
+            "features": list(X_train.columns),
+            "threshold": selected_thresholds["ensemble"],
+            "threshold_selection": metrics["threshold_selection"],
+        },
         ARTIFACT_DIR / "fraud_model.joblib",
     )
-    save_evaluation(y_test_array, probabilities, metrics, ARTIFACT_DIR)
+    save_comparison_evaluation(
+        y_test.to_numpy(), test_probabilities, metrics, ARTIFACT_DIR
+    )
     return metrics
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Train and evaluate the fraud detection ensemble.")
-    parser.add_argument("--data", default=str(DEFAULT_DATA_PATH), help="Path to labeled training CSV")
-    parser.add_argument("--test-data", default=None, help="Optional independent labeled test CSV")
-    parser.add_argument("--target", default="is_fraud", help="Binary target column (1 = fraud)")
-    parser.add_argument("--threshold", type=float, default=DEFAULT_THRESHOLD, help="Fraud probability threshold")
+    parser = argparse.ArgumentParser(
+        description="Train chronologically, select a recall-constrained threshold, and evaluate once."
+    )
+    parser.add_argument(
+        "--data", default=str(DEFAULT_DATA_PATH), help="Path to labeled Sparkov training CSV"
+    )
+    parser.add_argument(
+        "--test-data",
+        default="data/fraudTest.csv",
+        help="Untouched later-period CSV used for final evaluation",
+    )
+    parser.add_argument("--target", default="is_fraud", help="Binary target column")
+    parser.add_argument(
+        "--minimum-recall",
+        type=float,
+        default=0.95,
+        help="Minimum validation recall required during threshold selection",
+    )
     args = parser.parse_args()
-    metrics = train(args.data, args.target, args.threshold, args.test_data)
+    metrics = train(
+        data_path=args.data,
+        target=args.target,
+        test_data_path=args.test_data,
+        minimum_recall=args.minimum_recall,
+    )
     print(json.dumps(metrics, indent=2))
 
 

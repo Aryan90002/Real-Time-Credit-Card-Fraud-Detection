@@ -158,6 +158,11 @@ def _sparkov_features(
     target = ordered["is_fraud"].astype(int).reset_index(drop=True)
     features = features.reset_index(drop=True)
     features.attrs["temporal_ordered"] = True
+    if len(times):
+        features.attrs["timestamp_range"] = {
+            "start": times.iloc[0].isoformat(),
+            "end": times.iloc[-1].isoformat(),
+        }
     return features, target
 
 
@@ -173,6 +178,120 @@ def load_dataset(path: str | Path, target: str = "is_fraud") -> tuple[pd.DataFra
     if X.shape[1] == 0:
         raise ValueError("Dataset must contain at least one feature column.")
     return X, y
+
+
+def load_chronological_split(
+    path: str | Path, target: str = "is_fraud", train_fraction: float = 0.8
+) -> tuple[pd.DataFrame, pd.Series, pd.DataFrame, pd.Series]:
+    """Split a Sparkov CSV by time and build features without future history.
+
+    The training partition is engineered from its own rows. Validation rows
+    use the training partition as seed history and then only earlier validation
+    events, in timestamp order.
+    """
+    if not 0 < train_fraction < 1:
+        raise ValueError("train_fraction must be between 0 and 1.")
+
+    frame = _read_frame(path, target)
+    if target != "is_fraud" or not SPARKOV_REQUIRED_COLUMNS.issubset(frame.columns):
+        raise ValueError("Chronological split requires the Sparkov transaction columns.")
+    _validate_target(frame, target)
+
+    timestamps = pd.to_datetime(frame["trans_date_trans_time"], errors="coerce")
+    if timestamps.isna().any():
+        raise ValueError("Column 'trans_date_trans_time' contains invalid timestamps.")
+
+    order = np.argsort(timestamps.to_numpy(), kind="stable")
+    ordered = frame.iloc[order].reset_index(drop=True)
+    split_at = int(len(ordered) * train_fraction)
+    if split_at < 1 or split_at >= len(ordered):
+        raise ValueError("Dataset is too small for the requested chronological split.")
+
+    train_frame = ordered.iloc[:split_at].reset_index(drop=True)
+    validation_frame = ordered.iloc[split_at:].reset_index(drop=True)
+    X_train, y_train = _sparkov_features(train_frame)
+    X_validation, y_validation = _sparkov_features(
+        validation_frame, history_frame=train_frame
+    )
+
+    if y_train.nunique() != 2 or y_validation.nunique() != 2:
+        raise ValueError(
+            "Both chronological training and validation partitions must contain both classes."
+        )
+    return X_train, y_train, X_validation, y_validation
+
+
+def load_chronological_window(
+    path: str | Path,
+    train_end_fraction: float,
+    calibration_end_fraction: float,
+    evaluation_end_fraction: float,
+    target: str = "is_fraud",
+) -> tuple[
+    pd.DataFrame, pd.Series,
+    pd.DataFrame, pd.Series,
+    pd.DataFrame, pd.Series,
+]:
+    """Build one expanding train/calibration/evaluation window from Sparkov data.
+
+    Each partition is ordered by transaction time. Training features use only
+    earlier training events; calibration features use training plus earlier
+    calibration events; evaluation features use training, calibration, and
+    earlier evaluation events. Evaluation rows never seed earlier features.
+    """
+    if not (
+        0 < train_end_fraction < calibration_end_fraction < evaluation_end_fraction <= 1
+    ):
+        raise ValueError(
+            "Window fractions must satisfy 0 < train_end < calibration_end "
+            "< evaluation_end <= 1."
+        )
+
+    frame = _read_frame(path, target)
+    if target != "is_fraud" or not SPARKOV_REQUIRED_COLUMNS.issubset(frame.columns):
+        raise ValueError("Chronological windows require the Sparkov transaction columns.")
+    _validate_target(frame, target)
+    timestamps = pd.to_datetime(frame["trans_date_trans_time"], errors="coerce")
+    if timestamps.isna().any():
+        raise ValueError("Column 'trans_date_trans_time' contains invalid timestamps.")
+
+    order = np.argsort(timestamps.to_numpy(), kind="stable")
+    ordered = frame.iloc[order].reset_index(drop=True)
+    n_rows = len(ordered)
+    train_end = int(n_rows * train_end_fraction)
+    calibration_end = int(n_rows * calibration_end_fraction)
+    evaluation_end = int(n_rows * evaluation_end_fraction)
+    if train_end < 1 or calibration_end <= train_end or evaluation_end <= calibration_end:
+        raise ValueError("Dataset is too small for the requested chronological windows.")
+
+    train_frame = ordered.iloc[:train_end].reset_index(drop=True)
+    calibration_frame = ordered.iloc[train_end:calibration_end].reset_index(drop=True)
+    evaluation_frame = ordered.iloc[calibration_end:evaluation_end].reset_index(drop=True)
+
+    X_train, y_train = _sparkov_features(train_frame)
+    X_calibration, y_calibration = _sparkov_features(
+        calibration_frame, history_frame=train_frame
+    )
+    history_for_evaluation = pd.concat(
+        [train_frame, calibration_frame], ignore_index=True
+    )
+    X_evaluation, y_evaluation = _sparkov_features(
+        evaluation_frame, history_frame=history_for_evaluation
+    )
+
+    for name, labels in (
+        ("Training", y_train),
+        ("Calibration", y_calibration),
+        ("Evaluation", y_evaluation),
+    ):
+        if labels.nunique() != 2:
+            raise ValueError(f"{name} partition must contain both target classes.")
+
+    return (
+        X_train, y_train,
+        X_calibration, y_calibration,
+        X_evaluation, y_evaluation,
+    )
 
 
 def load_dataset_with_history(
