@@ -1,0 +1,14 @@
+
+.venv/
+__pycache__/
+*.pyc
+.git/
+.gitignore
+.env
+.env.*
+.streamlit/secrets.toml
+data/
+artifacts/transaction_history.db
+artifacts/metrics.json
+artifacts/test_set_evaluation.json
+artifacts/fraud_model_backup.joblib

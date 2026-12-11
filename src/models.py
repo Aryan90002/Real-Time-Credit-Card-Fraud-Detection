@@ -1,3 +1,4 @@
+
 from imblearn.over_sampling import SMOTE
 from imblearn.pipeline import Pipeline as ImbPipeline
 from sklearn.ensemble import RandomForestClassifier, StackingClassifier
@@ -27,14 +28,7 @@ def _base_pipeline(X, classifier, random_state: int, k_neighbors: int, sampling_
 
 
 def build_model(X, y, random_state: int = 42):
-    """Build a stacked XGBoost/Random Forest model with fold-local SMOTE.
-
-    Each base learner owns its preprocessing and SMOTE steps. In stacking CV,
-    these steps are fitted only on each fold's training partition, avoiding
-    synthetic-sample leakage into the fold used to generate meta-features.
-    SMOTE targets a 10% minority-to-majority ratio for highly imbalanced data,
-    rather than forcing a memory-expensive 1:1 balance.
-    """
+    """Build a smaller stacked XGBoost/Random Forest model."""
     class_counts = y.value_counts()
     if len(class_counts) != 2:
         raise ValueError("Training requires both legitimate (0) and fraud (1) examples.")
@@ -54,8 +48,8 @@ def build_model(X, y, random_state: int = 42):
     k_neighbors = max(1, min(5, min_inner_train_count - 1))
 
     xgb = XGBClassifier(
-        n_estimators=350,
-        max_depth=5,
+        n_estimators=100,
+        max_depth=4,
         learning_rate=0.05,
         subsample=0.85,
         colsample_bytree=0.85,
@@ -65,9 +59,10 @@ def build_model(X, y, random_state: int = 42):
         random_state=random_state,
         n_jobs=-1,
     )
+
     forest = RandomForestClassifier(
-        n_estimators=300,
-        max_depth=None,
+        n_estimators=80,
+        max_depth=18,
         min_samples_leaf=2,
         class_weight="balanced_subsample",
         random_state=random_state,
@@ -77,6 +72,7 @@ def build_model(X, y, random_state: int = 42):
     stacking_cv = StratifiedKFold(
         n_splits=cv_splits, shuffle=True, random_state=random_state
     )
+
     return StackingClassifier(
         estimators=[
             (
@@ -97,10 +93,11 @@ def build_model(X, y, random_state: int = 42):
 
 
 def build_random_forest_pipeline(X, y, random_state: int = 42):
-    """Build the project's existing Random Forest learner for rolling folds."""
+    """Build the smaller Random Forest learner for rolling folds."""
     class_counts = y.value_counts()
     if len(class_counts) != 2:
         raise ValueError("Training requires both legitimate (0) and fraud (1) examples.")
+
     minority_count = int(class_counts.min())
     majority_count = int(class_counts.max())
     if minority_count < 2:
@@ -108,14 +105,16 @@ def build_random_forest_pipeline(X, y, random_state: int = 42):
 
     sampling_ratio = min(1.0, max(0.10, minority_count / majority_count + 0.01))
     k_neighbors = min(5, minority_count - 1)
+
     forest = RandomForestClassifier(
-        n_estimators=300,
-        max_depth=None,
+        n_estimators=80,
+        max_depth=18,
         min_samples_leaf=2,
         class_weight="balanced_subsample",
         random_state=random_state,
         n_jobs=-1,
     )
+
     return _base_pipeline(
         X,
         forest,
