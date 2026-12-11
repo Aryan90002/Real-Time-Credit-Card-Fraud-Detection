@@ -47,6 +47,7 @@ def build_model(X, y, random_state: int = 42):
     min_inner_train_count = int(minority_count * (cv_splits - 1) / cv_splits)
     k_neighbors = max(1, min(5, min_inner_train_count - 1))
 
+    # Reduced XGBoost settings for lower memory usage
     xgb = XGBClassifier(
         n_estimators=100,
         max_depth=4,
@@ -60,6 +61,7 @@ def build_model(X, y, random_state: int = 42):
         n_jobs=-1,
     )
 
+    # Reduced Random Forest settings for lower memory usage
     forest = RandomForestClassifier(
         n_estimators=80,
         max_depth=18,
@@ -93,7 +95,7 @@ def build_model(X, y, random_state: int = 42):
 
 
 def build_random_forest_pipeline(X, y, random_state: int = 42):
-    """Build the smaller Random Forest learner for rolling folds."""
+    """Build the project's existing Random Forest learner for rolling folds."""
     class_counts = y.value_counts()
     if len(class_counts) != 2:
         raise ValueError("Training requires both legitimate (0) and fraud (1) examples.")
@@ -106,9 +108,10 @@ def build_random_forest_pipeline(X, y, random_state: int = 42):
     sampling_ratio = min(1.0, max(0.10, minority_count / majority_count + 0.01))
     k_neighbors = min(5, minority_count - 1)
 
+    # Original settings retained for rolling validation tests
     forest = RandomForestClassifier(
-        n_estimators=80,
-        max_depth=18,
+        n_estimators=300,
+        max_depth=None,
         min_samples_leaf=2,
         class_weight="balanced_subsample",
         random_state=random_state,
