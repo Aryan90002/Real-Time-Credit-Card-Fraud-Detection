@@ -232,3 +232,73 @@ The saved test results above are below the validation recall target of 95%; the 
 ## Responsible use and limitations
 
 This is a portfolio/learning prototype, not a production payment authorization system. The API implements request-based online scoring; it does not contain a Kafka/message-broker consumer or production-grade distributed state. Validate on representative, time-aware data; monitor drift; protect transaction information; calibrate thresholds; and require human/compliance review before operational use.
+
+## Deploy the dashboard and API separately
+
+The Streamlit dashboard and FastAPI service are separate processes. Deploying only
+`dashboard/app.py` will not provide predictions: the dashboard must reach a running
+API, and the API must be able to read the trained model bundle.
+
+### 1. Prepare the trained model artifact
+
+After training locally, confirm this file exists:
+
+```
+artifacts/fraud_model.joblib
+```
+
+The model and dataset are intentionally excluded from Git by `.gitignore`.
+Do not commit the model or transaction datasets to a public repository. Store the
+model in private artifact/object storage or transfer it securely to the API host.
+Place it on the API host and set:
+
+```
+FRAUD_MODEL_PATH=/absolute/path/to/fraud_model.joblib
+```
+
+The API's `/health` endpoint must return `{"status":"ready", ...}` before the
+dashboard is connected. A deployment without this file will start without a usable
+model and return `model_not_trained` from `/health`.
+
+### 2. Deploy the FastAPI backend
+
+Deploy the repository's root `Dockerfile` to a container host that supports persistent
+storage. Configure the service to listen on the host-provided port (the included
+Dockerfile currently listens on port 8000). Configure these environment variables:
+
+- `FRAUD_MODEL_PATH`: absolute path to the securely transferred model bundle.
+- `FRAUD_TRANSACTION_DB`: path on persistent storage, for example
+  `/var/data/transaction_history.db`.
+- `FRAUD_CARD_HASH_SALT`: a long, random, private value. Do not use the development
+  default in a public deployment.
+
+Set the health-check path to `/health`. Keep the model file and SQLite database on
+persistent storage if the host's container filesystem is ephemeral. Verify
+`https://YOUR-API-HOST/health` reports `ready`, then open
+`https://YOUR-API-HOST/docs` and test a prediction.
+
+### 3. Deploy the Streamlit dashboard
+
+On Streamlit Community Cloud, create an app from this GitHub repository and set the
+main file path to `dashboard/app.py`. In the app's **Settings → Secrets**, add:
+
+```toml
+FRAUD_API_URL = "https://YOUR-API-HOST"
+```
+
+The dashboard reads `FRAUD_API_URL` from Streamlit secrets (or from an environment
+variable). For local development it falls back to `http://127.0.0.1:8000`.
+After deployment, the green model-ready message should appear only when the remote
+API health check confirms that the model is loaded.
+
+### 4. Deployment smoke checks
+
+1. Open the API's `/health`; confirm `status` is `ready`.
+2. Open the API's `/docs`; submit a valid request to `POST /predict`.
+3. Open the public Streamlit URL; confirm it reports the remote API as ready.
+4. Submit a synthetic transaction and confirm a probability and classification appear.
+5. Restart the API service and confirm the model still loads and the SQLite history
+   remains available.
+
+Do not use real card numbers or real customer transaction data in this demo. This is
+a portfolio prototype, not a production payment decision system.
