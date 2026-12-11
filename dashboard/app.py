@@ -42,10 +42,14 @@ with online_tab:
         "merchant_long": -74.1,
         "city_population": 10000,
     }
+    # Initialize the sample only once; keep user edits across Streamlit reruns.
+    if "raw_transaction_json" not in st.session_state:
+        st.session_state.raw_transaction_json = json.dumps(raw_transaction, indent=2)
+
     with st.form("raw_transaction_form"):
         raw = st.text_area(
             "Raw transaction (JSON)",
-            value=json.dumps(raw_transaction, indent=2),
+            key="raw_transaction_json",
             height=320,
         )
         raw_submitted = st.form_submit_button("Score incoming transaction")
@@ -101,10 +105,13 @@ with feature_tab:
         "category": "grocery_pos",
         "state": "NY",
     }
+    if "raw_features_json" not in st.session_state:
+        st.session_state.raw_features_json = json.dumps(sample_features, indent=2)
+
     with st.form("feature_transaction_form"):
         raw_features = st.text_area(
             "Feature payload (JSON)",
-            value=json.dumps(sample_features, indent=2),
+            key="raw_features_json",
             height=360,
         )
         feature_submitted = st.form_submit_button("Check feature payload")
