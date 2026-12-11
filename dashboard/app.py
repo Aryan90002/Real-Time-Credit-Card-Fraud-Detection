@@ -9,8 +9,23 @@ st.set_page_config(page_title="Fraud Detection", page_icon="🛡️", layout="ce
 st.title("🛡️ Credit Card Fraud Detection")
 st.caption("Transaction scoring powered by your locally trained stacked ensemble.")
 
-api_url = os.getenv("FRAUD_API_URL", "http://127.0.0.1:8000").rstrip("/")
-st.info("Start the API in another terminal with: uvicorn api.main:app --reload")
+# Streamlit Community Cloud reads deployment settings from st.secrets;
+# local development can continue using the environment variable or localhost.
+try:
+    secret_api_url = st.secrets.get("FRAUD_API_URL")
+except Exception:
+    secret_api_url = None
+
+api_url = (
+    os.getenv("FRAUD_API_URL")
+    or secret_api_url
+    or "http://127.0.0.1:8000"
+).rstrip("/")
+
+if api_url.startswith(("http://127.0.0.1", "http://localhost")):
+    st.info("Local mode: start FastAPI in another terminal with: uvicorn api.main:app --reload")
+else:
+    st.caption("Connected to the configured remote fraud-scoring API.")
 
 try:
     health = requests.get(f"{api_url}/health", timeout=3)
